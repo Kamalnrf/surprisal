@@ -3,21 +3,27 @@
 // position (marks, variants, rules) is the same as in plain text.
 import {
   type EditorState,
+  Prec,
   type Range,
+  type StateCommand,
   StateField,
 } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  keymap,
   WidgetType,
 } from "@codemirror/view";
 import {
   HighlightStyle,
   syntaxHighlighting,
+  syntaxTree,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
+  deleteMarkupBackward,
+  insertNewlineContinueMarkupCommand,
   markdown,
   markdownLanguage,
 } from "@codemirror/lang-markdown";
@@ -163,8 +169,49 @@ const tasks = EditorView.domEventHandlers({
   },
 });
 
+/**
+ * Enter on an empty quote line (only `>` marks) drops one level of quoting,
+ * so a quote ends the way a list does instead of after two empty lines.
+ */
+export const exitQuote: StateCommand = ({ state, dispatch }) => {
+  const range = state.selection.main;
+  if (state.selection.ranges.length > 1 || !range.empty) return false;
+  const line = state.doc.lineAt(range.head);
+  const marks = line.text.trimEnd();
+  if (!/^(\s*>)+$/.test(marks)) return false;
+  // Not a `>` typed in a code block or anywhere Markdown doesn't see a quote.
+  let node: { name: string; parent: unknown } | null = syntaxTree(state)
+    .resolveInner(line.from + marks.length, -1);
+  while (node && node.name !== "Blockquote") node = node.parent as typeof node;
+  if (!node) return false;
+  const outer = marks.slice(0, marks.lastIndexOf(">")).trimEnd();
+  const insert = outer ? `${outer} ` : "";
+  dispatch(state.update({
+    changes: { from: line.from, to: line.to, insert },
+    selection: { anchor: line.from + insert.length },
+    scrollIntoView: true,
+    userEvent: "input",
+  }));
+  return true;
+};
+
 export const markdownEditing = [
-  markdown({ base: markdownLanguage, completeHTMLTags: false }),
+  markdown({
+    base: markdownLanguage,
+    completeHTMLTags: false,
+    addKeymap: false,
+  }),
+  // Enter on an empty item always leaves it (or lifts it a level), instead of
+  // CodeMirror's default of making a two-item list loose with a blank line.
+  // Quotes end the same way.
+  Prec.high(keymap.of([
+    { key: "Enter", run: exitQuote },
+    {
+      key: "Enter",
+      run: insertNewlineContinueMarkupCommand({ nonTightLists: false }),
+    },
+    { key: "Backspace", run: deleteMarkupBackward },
+  ])),
   syntaxHighlighting(style),
   lines,
   tasks,

@@ -1,11 +1,13 @@
 // Typing helpers for Markdown: shortcuts, input rules and smart punctuation.
 // Everything still writes plain GFM, so the saved text stays portable.
 import {
+  ChangeSet,
   type ChangeSpec,
   EditorSelection,
   type EditorState,
   StateEffect,
   StateField,
+  type Text,
   type Transaction,
   type TransactionSpec,
 } from "@codemirror/state";
@@ -65,26 +67,168 @@ export function link(state: EditorState, url = ""): Spec {
   });
 }
 
-const LIST_ITEM = /^\s*(?:[-*+]|\d{1,9}[.)])[ \t]/;
+const LIST_ITEM = /^(\s*)([-*+]|(\d{1,9})([.)]))([ \t]+|$)/;
 
-/** Indents (or outdents) every selected list item by two spaces. */
-export function indentList(state: EditorState, outdent: boolean): Spec | null {
-  const lines = new Set<number>();
-  for (const range of state.selection.ranges) {
-    for (
-      let n = state.doc.lineAt(range.from).number;
-      n <= state.doc.lineAt(range.to).number;
-      n++
-    ) lines.add(n);
+interface Item {
+  indent: number; // Columns before the marker.
+  content: number; // Column where the item's text starts.
+  number?: number; // Set for ordered items.
+  delimiter?: string;
+  digits: [number, number]; // Where the number sits in the line.
+}
+
+function listItem(text: string): Item | null {
+  const m = LIST_ITEM.exec(text);
+  if (!m) return null;
+  const indent = m[1].length;
+  return {
+    indent,
+    content: m[0].length || indent + m[2].length + 1,
+    number: m[3] ? Number(m[3]) : undefined,
+    delimiter: m[4],
+    digits: [indent, indent + (m[3]?.length ?? 0)],
+  };
+}
+
+const indentOf = (text: string) => /^ */.exec(text)![0].length;
+const blank = (text: string) => !text.trim();
+
+/**
+ * The item a nested item would belong to (`parent`), or the item before it in
+ * its own list (`sibling`), searching up from line `n`.
+ */
+function neighbour(
+  doc: Text,
+  n: number,
+  indent: number,
+  want: "parent" | "sibling",
+): Item | null {
+  for (let i = n - 1; i >= 1; i--) {
+    const text = doc.line(i).text;
+    if (blank(text)) continue;
+    const item = listItem(text);
+    if (!item) {
+      // A paragraph back at the margin after a blank line ended the list.
+      if (indentOf(text) === 0 && i > 1 && blank(doc.line(i - 1).text)) break;
+      continue;
+    }
+    if (item.content <= indent) return want === "parent" ? item : null;
+    if (item.indent <= indent) return want === "sibling" ? item : null;
   }
-  const items = [...lines].map((n) => state.doc.line(n));
-  if (!items.length || !items.every((l) => LIST_ITEM.test(l.text))) return null;
-  const changes = items.flatMap((line): ChangeSpec[] => {
-    if (!outdent) return [{ from: line.from, insert: "  " }];
-    const spaces = /^ {0,2}/.exec(line.text)![0].length;
-    return spaces ? [{ from: line.from, to: line.from + spaces }] : [];
-  });
-  return changes.length ? { changes } : null;
+  return null;
+}
+
+/**
+ * Renumbers ordered items in the list around the `moved` lines. A moved item
+ * that starts a new (nested) list starts it at 1.
+ */
+function renumber(doc: Text, moved: number[]): ChangeSpec[] {
+  let first = Math.min(...moved), last = Math.max(...moved);
+  // Widen to the whole list: through blank lines that lie between its items.
+  const inList = (n: number) => {
+    const text = doc.line(n).text;
+    return !!listItem(text) || indentOf(text) > 0;
+  };
+  while (
+    first > 1 && (!blank(doc.line(first - 1).text) ||
+      (first > 2 && inList(first - 2) && inList(first)))
+  ) first--;
+  while (
+    last < doc.lines && (!blank(doc.line(last + 1).text) ||
+      (last + 2 <= doc.lines && inList(last + 2)))
+  ) last++;
+  const changes: ChangeSpec[] = [];
+  const stack: Item[] = [];
+  for (let n = first; n <= last; n++) {
+    const line = doc.line(n);
+    const item = listItem(line.text);
+    if (!item) continue;
+    const setNumber = (number: number) => {
+      if (item.number !== number) {
+        changes.push({
+          from: line.from + item.digits[0],
+          to: line.from + item.digits[1],
+          insert: String(number),
+        });
+      }
+      return { ...item, number };
+    };
+    while (stack.length && item.indent < stack.at(-1)!.indent) stack.pop();
+    const top = stack.at(-1);
+    const sibling = top && item.indent < top.content;
+    if (
+      sibling && top.number !== undefined && item.number !== undefined &&
+      top.delimiter === item.delimiter
+    ) {
+      stack[stack.length - 1] = setNumber(top.number + 1);
+      continue;
+    }
+    if (sibling) stack.pop();
+    const restart = item.number !== undefined && moved.includes(n);
+    stack.push(restart ? setNumber(1) : item);
+  }
+  return changes;
+}
+
+/**
+ * Nests every selected list item under the item before it (or lifts it out
+ * to its parent's level when outdenting), with any items nested inside it,
+ * and renumbers the ordered lists that changed.
+ */
+export function indentList(state: EditorState, outdent: boolean): Spec | null {
+  const { doc } = state;
+  const shifts = new Map<number, number>();
+  for (const range of state.selection.ranges) {
+    const from = doc.lineAt(range.from).number;
+    const to = doc.lineAt(range.to).number;
+    const items = [];
+    for (let n = from; n <= to; n++) {
+      const item = listItem(doc.line(n).text);
+      if (!item) return null;
+      items.push(item);
+    }
+    const head = items[0];
+    let delta: number;
+    if (outdent) {
+      const parent = neighbour(doc, from, head.indent, "parent");
+      delta = (parent?.indent ?? 0) - head.indent;
+    } else {
+      const sibling = neighbour(doc, from, head.indent, "sibling");
+      delta = sibling ? sibling.content - head.indent : 0;
+    }
+    if (!delta) continue;
+    // Items nested in the last selected one move with it.
+    const deepest = Math.min(...items.map((item) => item.content));
+    let end = to;
+    for (let n = to + 1; n <= doc.lines; n++) {
+      const text = doc.line(n).text;
+      if (blank(text)) continue;
+      if (indentOf(text) < deepest) break;
+      end = n;
+    }
+    for (let n = from; n <= end; n++) {
+      if (!blank(doc.line(n).text)) shifts.set(n, delta);
+    }
+  }
+  // Tab in a list never moves focus out of the editor, even when it can't nest.
+  if (!shifts.size) return {};
+  const indent = state.changes(
+    [...shifts].map(([n, delta]): ChangeSpec => {
+      const line = doc.line(n);
+      return delta > 0
+        ? { from: line.from, insert: " ".repeat(delta) }
+        : {
+          from: line.from,
+          to: line.from + Math.min(-delta, indentOf(line.text)),
+        };
+    }),
+  );
+  const after = indent.apply(doc);
+  const renumbered = ChangeSet.of(
+    renumber(after, [...shifts.keys()]),
+    after.length,
+  );
+  return { changes: indent.compose(renumbered) };
 }
 
 const CODE = new Set([
